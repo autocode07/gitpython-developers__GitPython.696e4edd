@@ -309,7 +309,9 @@ class Submodule(IndexObject, Iterable, Traversable):
     #{ Edit Interface
 
     @classmethod
-    def add(cls, repo, name, path, url=None, branch=None, no_checkout=False, depth=None, env=None):
+    @classmethod
+    def add(cls, repo, name, path, url=None, branch=None, no_checkout=False,
+        depth=None, env=None):
         """Add a new submodule to the given repository. This will alter the index
         as well as the .gitmodules file, but will not create a new commit.
         If the submodule already exists, no matter if the configuration differs
@@ -347,98 +349,101 @@ class Submodule(IndexObject, Iterable, Traversable):
             update fails for instance"""
         if repo.bare:
             raise InvalidGitRepositoryError("Cannot add submodules to bare repositories")
-        # END handle bare repos
-
+    
+        # Check if submodule already exists
+        try:
+            for sm in cls.iter_items(repo):
+                if sm.name == name:
+                    return sm
+        except (IOError, BadName):
+            # No .gitmodules file exists yet, continue with creation
+            pass
+    
+        # Convert path to relative path
         path = cls._to_relative_path(repo, path)
-
-        # assure we never put backslashes into the url, as some operating systems
-        # like it ...
-        if url is not None:
-            url = to_native_path_linux(url)
-        # END assure url correctness
-
-        # INSTANTIATE INTERMEDIATE SM
-        sm = cls(repo, cls.NULL_BIN_SHA, cls.k_default_mode, path, name, url='invalid-temporary')
-        if sm.exists():
-            # reretrieve submodule from tree
-            try:
-                sm = repo.head.commit.tree[path]
-                sm._name = name
-                return sm
-            except KeyError:
-                # could only be in index
-                index = repo.index
-                entry = index.entries[index.entry_key(path, 0)]
-                sm.binsha = entry.binsha
-                return sm
-            # END handle exceptions
-        # END handle existing
-
-        # fake-repo - we only need the functionality on the branch instance
-        br = git.Head(repo, git.Head.to_full_path(str(branch) or cls.k_head_default))
-        has_module = sm.module_exists()
-        branch_is_default = branch is None
-        if has_module and url is not None:
-            if url not in [r.url for r in sm.module().remotes]:
-                raise ValueError(
-                    "Specified URL '%s' does not match any remote url of the repository at '%s'" % (url, sm.abspath))
-            # END check url
-        # END verify urls match
-
-        mrepo = None
+    
+        # Check if path already exists in index
+        index = repo.index
+        if index.entry_key(path, 0) in index.entries:
+            raise ValueError("Path '%s' already exists in index" % path)
+    
+        # Get absolute path for the submodule
+        module_checkout_abspath = osp.join(repo.working_tree_dir, path)
+    
+        # Handle URL resolution
         if url is None:
-            if not has_module:
-                raise ValueError("A URL was not given and existing repository did not exsit at %s" % path)
-            # END check url
-            mrepo = sm.module()
-            urls = [r.url for r in mrepo.remotes]
-            if not urls:
-                raise ValueError("Didn't find any remote url in repository at %s" % sm.abspath)
-            # END verify we have url
-            url = urls[0]
+            # Try to get URL from existing repository at path
+            if not osp.exists(module_checkout_abspath):
+                raise ValueError("Cannot determine URL for submodule at '%s' - path does not exist and no URL provided" % path)
+            try:
+                existing_repo = git.Repo(module_checkout_abspath)
+                if len(existing_repo.remotes) == 0:
+                    raise ValueError("Repository at '%s' has no remotes, cannot determine URL" % path)
+                url = existing_repo.remotes[0].url
+            except InvalidGitRepositoryError:
+                raise ValueError("Path '%s' is not a valid git repository and no URL provided" % path)
+    
+        # Prepare clone arguments
+        clone_kwargs = {}
+        if no_checkout:
+            clone_kwargs['n'] = True
+        if depth is not None:
+            clone_kwargs['depth'] = depth
+        if env is not None:
+            clone_kwargs['env'] = env
+    
+        # Clone or verify repository exists
+        if not osp.exists(module_checkout_abspath):
+            # Clone the repository
+            mrepo = cls._clone_repo(repo, url, path, name, **clone_kwargs)
+            binsha = mrepo.head.commit.binsha
         else:
-            # clone new repo
-            kwargs = {'n': no_checkout}
-            if not branch_is_default:
-                kwargs['b'] = br.name
-            # END setup checkout-branch
-
-            if depth:
-                if isinstance(depth, int):
-                    kwargs['depth'] = depth
-                else:
-                    raise ValueError("depth should be an integer")
-
-            # _clone_repo(cls, repo, url, path, name, **kwargs):
-            mrepo = cls._clone_repo(repo, url, path, name, env=env, **kwargs)
-        # END verify url
-
-        ## See #525 for ensuring git urls in config-files valid under Windows.
-        url = Git.polish_url(url)
-
-        # It's important to add the URL to the parent config, to let `git submodule` know.
-        # otherwise there is a '-' character in front of the submodule listing
-        #  a38efa84daef914e4de58d1905a500d8d14aaf45 mymodule (v0.9.0-1-ga38efa8)
-        # -a38efa84daef914e4de58d1905a500d8d14aaf45 submodules/intermediate/one
-        with sm.repo.config_writer() as writer:
-            writer.set_value(sm_section(name), 'url', url)
-
-        # update configuration and index
-        index = sm.repo.index
-        with sm.config_writer(index=index, write=False) as writer:
-            writer.set_value('url', url)
-            writer.set_value('path', path)
-
-            sm._url = url
-            if not branch_is_default:
-                # store full path
-                writer.set_value(cls.k_head_option, br.path)
-                sm._branch_path = br.path
-
-        # we deliberately assume that our head matches our index !
-        sm.binsha = mrepo.head.commit.binsha
-        index.add([sm], write=True)
-
+            # Repository already exists, get its current HEAD
+            try:
+                mrepo = git.Repo(module_checkout_abspath)
+                binsha = mrepo.head.commit.binsha
+            except InvalidGitRepositoryError:
+                raise ValueError("Directory at '%s' exists but is not a valid git repository" % path)
+    
+        # Determine branch path
+        if branch is not None:
+            branch_path = git.Head.to_full_path(branch)
+        else:
+            branch_path = git.Head.to_full_path(cls.k_head_default)
+    
+        # Update .gitmodules file
+        gitmodules_path = osp.join(repo.working_tree_dir, cls.k_modules_file)
+        writer = SubmoduleConfigParser(gitmodules_path, read_only=False)
+    
+        # Add submodule section
+        section_name = sm_section(name)
+        if not writer.has_section(section_name):
+            writer.add_section(section_name)
+    
+        writer.set_value(section_name, 'path', path)
+        writer.set_value(section_name, 'url', url)
+        if branch is not None:
+            writer.set_value(section_name, cls.k_head_option, branch)
+    
+        writer.write()
+    
+        # Add .gitmodules to index
+        index.add([cls.k_modules_file])
+    
+        # Add submodule entry to index
+        # Create index entry for submodule
+        index_entry = git.IndexEntry.from_stat(stat.lstat(module_checkout_abspath), binsha, 0, path)
+        # Override mode to submodule mode
+        index_entry = git.IndexEntry(
+            (index_entry.ctime, index_entry.mtime, index_entry.dev, index_entry.ino,
+             cls.k_default_mode, index_entry.uid, index_entry.gid, index_entry.size,
+             binsha, index_entry.flags, path)
+        )
+        index.entries[index.entry_key(path, 0)] = index_entry
+        index.write()
+    
+        # Create and return submodule instance
+        sm = cls(repo, binsha, cls.k_default_mode, path, name, url=url, branch_path=branch_path)
         return sm
 
     def update(self, recursive=False, init=True, to_latest_revision=False, progress=None, dry_run=False,
