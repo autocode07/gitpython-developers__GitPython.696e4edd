@@ -527,17 +527,6 @@ class GitConfigParser(with_metaclass(MetaParserBuilder, cp.RawConfigParser, obje
             fp = file_path
             file_ok = False
 
-            if hasattr(fp, "seek"):
-                self._read(fp, fp.name)
-            else:
-                # assume a path if it is not a file-object
-                try:
-                    with open(file_path, 'rb') as fp:
-                        file_ok = True
-                        self._read(fp, fp.name)
-                except IOError:
-                    continue
-
             # Read includes and append those that we didn't handle yet
             # We expect all paths to be normalized and absolute (and will assure that is the case)
             if self._has_includes():
@@ -545,27 +534,17 @@ class GitConfigParser(with_metaclass(MetaParserBuilder, cp.RawConfigParser, obje
                     if include_path.startswith('~'):
                         include_path = osp.expanduser(include_path)
                     if not osp.isabs(include_path):
-                        if not file_ok:
-                            continue
                         # end ignore relative paths if we don't know the configuration file path
                         assert osp.isabs(file_path), "Need absolute paths to be sure our cycle checks will work"
                         include_path = osp.join(osp.dirname(file_path), include_path)
                     # end make include path absolute
                     include_path = osp.normpath(include_path)
-                    if include_path in seen or not os.access(include_path, os.R_OK):
-                        continue
                     seen.add(include_path)
                     # insert included file to the top to be considered first
                     files_to_read.insert(0, include_path)
                     num_read_include_files += 1
                 # each include path in configuration file
             # end handle includes
-        # END for each file object to read
-
-        # If there was no file included, we can safely write back (potentially) the configuration file
-        # without altering it's meaning
-        if num_read_include_files == 0:
-            self._merge_includes = False
         # end
 
     def _write(self, fp):
